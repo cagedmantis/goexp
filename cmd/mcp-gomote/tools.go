@@ -85,7 +85,7 @@ func (s *server) toolCreateInstance(ctx context.Context, raw json.RawMessage) ca
 	if s.cfg.maxInstances > 0 && s.created.Load() >= int64(s.cfg.maxInstances) {
 		return errorResult(fmt.Sprintf("instance limit reached (%d); destroy an instance first", s.cfg.maxInstances))
 	}
-	inst, err := s.client.Create(ctx, gomoteclient.CreateOptions{BuilderType: a.BuilderType})
+	inst, err := s.client.Create(ctx, gomoteclient.CreateOptions{BuilderType: gomoteclient.BuilderType(a.BuilderType)})
 	if err != nil {
 		return s.fail("failed to create instance", err)
 	}

@@ -6,6 +6,7 @@ package gomoteclient
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -68,6 +69,11 @@ type Config struct {
 	// then a hard error rather than an implicit network build.
 	AllowBootstrap bool
 
+	// Server overrides the coordinator address (gomote's global -server flag,
+	// for example "gomote.golang.org:443"). When empty, gomote's built-in
+	// default is used. The value is validated to reject argument injection.
+	Server string
+
 	// Retry governs transient-failure handling. The zero value is replaced by
 	// DefaultRetryPolicy; individual zero fields are filled with defaults.
 	Retry RetryPolicy
@@ -96,6 +102,7 @@ type Client struct {
 	cfg     Config
 	retry   RetryPolicy
 	env     []string
+	global  []string // global flags prepended ahead of every subcommand
 
 	run       runner
 	log       *slog.Logger
@@ -119,6 +126,11 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	retry := cfg.Retry
 	retry.applyDefaults()
 
+	global, err := globalFlags(cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	bin, src, version, err := resolveBinary(ctx, cfg, log)
 	if err != nil {
 		return nil, err
@@ -131,6 +143,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		cfg:       cfg,
 		retry:     retry,
 		env:       deriveEnv(cfg),
+		global:    global,
 		run:       execRunner{},
 		log:       log,
 		sleep:     sleepCtx,
@@ -138,6 +151,64 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		instances: make(map[string]string),
 	}
 	return c, nil
+}
+
+// Option configures a Client built by NewClient. Options are a thin, fluent
+// alternative to constructing a Config literal; they compose left to right.
+type Option func(*Config)
+
+// WithBinaryPath pins an explicit gomote binary instead of resolving from PATH.
+func WithBinaryPath(path string) Option { return func(c *Config) { c.BinaryPath = path } }
+
+// WithServer overrides the coordinator address (the global -server flag).
+func WithServer(addr string) Option { return func(c *Config) { c.Server = addr } }
+
+// WithBootstrap enables building gomote from source when it is missing, pinning
+// the given module version (empty resolves "@latest").
+func WithBootstrap(version string) Option {
+	return func(c *Config) {
+		c.AllowBootstrap = true
+		c.GomoteVersion = version
+	}
+}
+
+// WithSandboxDir sets the directory used to cache a bootstrapped gomote.
+func WithSandboxDir(dir string) Option { return func(c *Config) { c.SandboxDir = dir } }
+
+// WithRetryPolicy installs a custom retry policy.
+func WithRetryPolicy(p RetryPolicy) Option { return func(c *Config) { c.Retry = p } }
+
+// WithDefaultTimeout bounds each command attempt when the caller sets no deadline.
+func WithDefaultTimeout(d time.Duration) Option { return func(c *Config) { c.DefaultTimeout = d } }
+
+// WithLogger directs structured, secret-redacted diagnostics to l.
+func WithLogger(l *slog.Logger) Option { return func(c *Config) { c.Logger = l } }
+
+// WithEnv sets the explicit subprocess environment, bypassing the curated allowlist.
+func WithEnv(env []string) Option { return func(c *Config) { c.Env = env } }
+
+// NewClient is the functional-options constructor: it assembles a Config from
+// opts and delegates to New. It is equivalent to New with a Config literal and
+// is provided for call sites that prefer a fluent style.
+func NewClient(ctx context.Context, opts ...Option) (*Client, error) {
+	var cfg Config
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return New(ctx, cfg)
+}
+
+// globalFlags builds the validated global-flag vector prepended to every gomote
+// invocation.
+func globalFlags(cfg Config) ([]string, error) {
+	var g []string
+	if cfg.Server != "" {
+		if err := validateFlagValue(cfg.Server); err != nil {
+			return nil, fmt.Errorf("gomoteclient: invalid Server: %w", err)
+		}
+		g = append(g, "-server", cfg.Server)
+	}
+	return g, nil
 }
 
 // track records a live instance for telemetry and cleanup.

@@ -48,4 +48,14 @@
 //		Args:    []string{"test", "-bench", "."},
 //	})
 //	_ = res
+//
+// # Coverage
+//
+// The wrapper exposes create, list, run, push, destroy, ping, ls, rm, the
+// put/puttar/putbootstrap upload family, and gettar download. Builder types are
+// the named [BuilderType]; discover the authoritative set for the connected
+// coordinator with [Client.BuilderTypes] rather than hard-coding names. The
+// coordinator address is selectable via [Config.Server]. gomote's interactive
+// (ssh, rdp) and group subcommands are intentionally out of scope: they do not
+// fit a captured-output, single-instance model.
 package gomoteclient

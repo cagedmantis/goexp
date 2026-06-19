@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -29,18 +31,33 @@ type fakeRunner struct {
 	mu    sync.Mutex
 	calls [][]string
 	envs  [][]string
+	dirs  []string
 	resp  []fakeResp
 	idx   int
+	// hook, if set, runs on each invocation before the response is returned,
+	// allowing a test to simulate filesystem side effects (e.g. gettar writing
+	// a tarball into the working directory).
+	hook func(invocation)
 }
 
-func (f *fakeRunner) run(_ context.Context, bin string, args, env []string) ([]byte, []byte, int, error) {
+func (f *fakeRunner) run(_ context.Context, bin string, inv invocation) ([]byte, []byte, int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, append([]string{bin}, args...))
-	f.envs = append(f.envs, env)
+	f.calls = append(f.calls, append([]string{bin}, inv.args...))
+	f.envs = append(f.envs, inv.env)
+	f.dirs = append(f.dirs, inv.dir)
+	if f.hook != nil {
+		f.hook(inv)
+	}
 	r := f.resp[min(f.idx, len(f.resp)-1)]
 	f.idx++
 	return []byte(r.stdout), []byte(r.stderr), r.code, r.err
+}
+
+func (f *fakeRunner) lastDir() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dirs[len(f.dirs)-1]
 }
 
 func (f *fakeRunner) lastArgs() []string {
@@ -124,7 +141,7 @@ func TestRunBuildsArgs(t *testing.T) {
 	}
 	want := []string{
 		"/usr/bin/gomote", "run", "-dir", "tmp/sharded",
-		"-path", "$PATH:/home/x/gobin", "-e", "GOBIN=/y",
+		"-path", "$PATH,/home/x/gobin", "-e", "GOBIN=/y",
 		"user-gotip-linux-amd64-0", "go", "test", "-bench", ".",
 	}
 	if got := f.lastArgs(); !reflect.DeepEqual(got, want) {
@@ -300,6 +317,161 @@ func TestRedactionInInfoAndArgs(t *testing.T) {
 	want := []string{"create", "-e", "AUTH_TOKEN=***REDACTED***", "-e", "GOBIN=/x", "builder"}
 	if !reflect.DeepEqual(args, want) {
 		t.Errorf("redactArgs = %v, want %v", args, want)
+	}
+}
+
+func TestRunExtraFlags(t *testing.T) {
+	f := &fakeRunner{resp: []fakeResp{{stdout: "ok"}}}
+	c := testClient(f)
+	in := &Instance{id: "user-b-0", client: c}
+
+	_, err := in.Run(context.Background(), RunOptions{
+		System:     true,
+		Debug:      true,
+		Firewall:   true,
+		BuilderEnv: "linux-amd64-race",
+		Command:    "go",
+		Args:       []string{"version"},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := []string{
+		"/usr/bin/gomote", "run", "-system", "-debug", "-firewall",
+		"-builderenv", "linux-amd64-race", "user-b-0", "go", "version",
+	}
+	if got := f.lastArgs(); !reflect.DeepEqual(got, want) {
+		t.Errorf("args = %v, want %v", got, want)
+	}
+}
+
+func TestGetRunsInTempDirAndMovesFile(t *testing.T) {
+	const id = "user-gotip-linux-amd64-0"
+	payload := []byte("tar-bytes")
+	f := &fakeRunner{
+		resp: []fakeResp{{}},
+		// Simulate gomote gettar: write <id>.tar.gz into the working directory.
+		hook: func(inv invocation) {
+			if inv.dir == "" {
+				t.Errorf("gettar must run in a private working directory, got empty dir")
+				return
+			}
+			if err := os.WriteFile(filepath.Join(inv.dir, id+".tar.gz"), payload, 0o600); err != nil {
+				t.Errorf("write fake tar: %v", err)
+			}
+		},
+	}
+	c := testClient(f)
+	in := &Instance{id: id, client: c}
+
+	out := filepath.Join(t.TempDir(), "download.tar.gz")
+	if err := in.Get(context.Background(), GetOptions{Dir: "tmp", Output: out}); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("read output: %v", err)
+	}
+	if !reflect.DeepEqual(got, payload) {
+		t.Errorf("output = %q, want %q", got, payload)
+	}
+	// The temp working directory must be cleaned up.
+	if dir := f.lastDir(); dir != "" {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("temp dir %q not removed (stat err = %v)", dir, err)
+		}
+	}
+	args := f.lastArgs()
+	want := []string{"/usr/bin/gomote", "gettar", "-dir", "tmp", id}
+	if !reflect.DeepEqual(args, want) {
+		t.Errorf("args = %v, want %v", args, want)
+	}
+}
+
+func TestPutMode(t *testing.T) {
+	f := &fakeRunner{resp: []fakeResp{{}}}
+	c := testClient(f)
+	in := &Instance{id: "user-b-0", client: c}
+	if err := in.Put(context.Background(), PutOptions{Source: "local", Dest: "remote", Mode: 0o755}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	want := []string{"/usr/bin/gomote", "put", "-mode", "0755", "user-b-0", "local", "remote"}
+	if got := f.lastArgs(); !reflect.DeepEqual(got, want) {
+		t.Errorf("args = %v, want %v", got, want)
+	}
+}
+
+func TestLsAndRemoveAndPing(t *testing.T) {
+	f := &fakeRunner{resp: []fakeResp{{stdout: "a\nb\n"}}}
+	c := testClient(f)
+	in := &Instance{id: "user-b-0", client: c}
+
+	lines, err := in.Ls(context.Background(), LsOptions{Dir: "go/src", Recursive: true, Digest: true, Skip: []string{"x", "y"}})
+	if err != nil {
+		t.Fatalf("Ls: %v", err)
+	}
+	if !reflect.DeepEqual(lines, []string{"a", "b"}) {
+		t.Errorf("lines = %v", lines)
+	}
+	wantLs := []string{"/usr/bin/gomote", "ls", "-R", "-d", "-skip", "x,y", "user-b-0", "go/src"}
+	if got := f.lastArgs(); !reflect.DeepEqual(got, wantLs) {
+		t.Errorf("ls args = %v, want %v", got, wantLs)
+	}
+
+	if err := in.Remove(context.Background(), "a", "b/c"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	wantRm := []string{"/usr/bin/gomote", "rm", "user-b-0", "a", "b/c"}
+	if got := f.lastArgs(); !reflect.DeepEqual(got, wantRm) {
+		t.Errorf("rm args = %v, want %v", got, wantRm)
+	}
+
+	if err := in.Remove(context.Background()); err == nil {
+		t.Error("Remove with no paths must error")
+	}
+
+	if err := in.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+}
+
+func TestServerGlobalFlagPrepended(t *testing.T) {
+	f := &fakeRunner{resp: []fakeResp{{stdout: "ok"}}}
+	c := testClient(f)
+	c.global = []string{"-server", "staging.example:443"}
+	in := &Instance{id: "user-b-0", client: c}
+
+	if _, err := in.Run(context.Background(), RunOptions{Command: "true"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := []string{"/usr/bin/gomote", "-server", "staging.example:443", "run", "user-b-0", "true"}
+	if got := f.lastArgs(); !reflect.DeepEqual(got, want) {
+		t.Errorf("args = %v, want %v", got, want)
+	}
+}
+
+func TestErrInstanceNotFound(t *testing.T) {
+	f := &fakeRunner{resp: []fakeResp{
+		{stderr: "rpc error: no such instance", code: 1, err: errors.New("exit 1")},
+	}}
+	c := testClient(f)
+	in := &Instance{id: "user-b-0", client: c}
+	err := in.Ping(context.Background())
+	if !errors.Is(err, ErrInstanceNotFound) {
+		t.Fatalf("err = %v, want ErrInstanceNotFound", err)
+	}
+	var ce *CommandError
+	if !errors.As(err, &ce) {
+		t.Errorf("error should still unwrap to *CommandError, got %T", err)
+	}
+}
+
+func TestBuilderTypeValidate(t *testing.T) {
+	if err := BuilderType("gotip-linux-amd64").Validate(); err != nil {
+		t.Errorf("valid builder rejected: %v", err)
+	}
+	if err := BuilderType("evil; rm -rf /").Validate(); err == nil {
+		t.Error("malicious builder type accepted")
 	}
 }
 
