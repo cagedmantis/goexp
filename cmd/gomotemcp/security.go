@@ -17,7 +17,8 @@ import (
 // argument as a separate token, so there is no shell-metacharacter injection
 // surface. These checks add defense in depth at the LLM boundary: they keep
 // untrusted input from being interpreted as flags, smuggling control characters
-// across the line-delimited protocol, or exhausting resources.
+// across the line-delimited protocol, traversing the filesystem, or exhausting
+// resources.
 
 const (
 	maxTokenLen = 4096
@@ -79,24 +80,40 @@ func validateCommand(command string, args []string) error {
 	return nil
 }
 
+// validatePathArg validates a remote path or package operand. In addition to
+// the token checks it rejects a leading '-', so the agent cannot smuggle a flag
+// into a positional slot of the underlying gomote command.
+func validatePathArg(p string) error {
+	if p == "" {
+		return errors.New("empty path")
+	}
+	if err := validateToken(p); err != nil {
+		return err
+	}
+	if strings.HasPrefix(p, "-") {
+		return fmt.Errorf("path %q must not begin with '-'", p)
+	}
+	return nil
+}
+
 // confinePath resolves a caller-supplied relative path against base and
 // guarantees the result stays within base, defeating path traversal via "..",
 // absolute paths, or embedded control characters from LLM input.
 func confinePath(base, rel string) (string, error) {
 	if rel == "" {
-		return "", errors.New("output_path is required")
+		return "", errors.New("path is required")
 	}
 	if strings.ContainsAny(rel, "\x00\n\r") {
-		return "", errors.New("output_path contains control characters")
+		return "", errors.New("path contains control characters")
 	}
 	if filepath.IsAbs(rel) {
-		return "", errors.New("output_path must be relative to the download directory")
+		return "", errors.New("path must be relative to the permitted directory")
 	}
 	// Join cleans the path; then confirm it did not climb out of base via "..".
 	dest := filepath.Join(base, rel)
 	within, err := filepath.Rel(base, dest)
 	if err != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) {
-		return "", errors.New("output_path escapes the permitted download directory")
+		return "", errors.New("path escapes the permitted directory")
 	}
 	return dest, nil
 }

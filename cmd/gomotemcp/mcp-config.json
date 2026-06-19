@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "gomotemcp": {
+      "command": "gomotemcp",
+      "args": [],
+      "env": {
+        "GOMOTE_MCP_DOWNLOAD_DIR": "/Users/you/go-debug/downloads",
+        "GOMOTE_MCP_UPLOAD_DIR": "/Users/you/go-debug/uploads",
+        "GOMOTE_MCP_ALLOWED_BUILDERS": "gotip-linux-amd64,gotip-darwin-arm64",
+        "GOMOTE_MCP_MAX_INSTANCES": "4",
+        "GOMOTE_MCP_RUN_TIMEOUT": "10m"
+      }
+    }
+  }
+}
