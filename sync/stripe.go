@@ -1,0 +1,134 @@
+// Copyright 2025 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sync
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+)
+
+// stripeArr is the slice of pointers to uint64. Each index in the slice
+// corresponds to an uint64 which should only be modified by a single P. Each
+// uint64 is stored in a counterBlock of memory that is associated with a unique P.
+// The stripeArr contains values for a counter that span multiple different counterBlocks.
+type stripeArr []*uint64
+
+// stripe handles the dynamic growth of the sharded counters.
+// It can only grow.
+type stripe struct {
+	mu sync.Mutex // serializes stripe growth
+
+	stripeCap atomic.Uint32           // current capacity (number of counters)
+	block     atomic.Pointer[*uint64] // stripe block
+}
+
+// newStripe returns a new stripe initialized with a capacity
+// appropriate for GOMAXPROCS length of counters.
+func newStripe() *stripe {
+	pCount := runtime.GOMAXPROCS(0)
+	shards := make(stripeArr, pCount)
+	var cnt int
+	for intPtr := range allocCounters(pCount) {
+		shards[cnt] = intPtr
+		cnt++
+	}
+	s := new(stripe)
+	s.block.Store(&shards[0])
+	s.stripeCap.Store(uint32(pCount))
+	return s
+}
+
+// get returns the counter associated with the current P.
+// The caller must have the current P pinned (runtime_procPin).
+// If the request pID is larger than the capacity for the stripe,
+// get grows the stripe to accommodate it. We assume that the number
+// of Ps has grown.
+func (s *stripe) get(pID int) *uint64 {
+	stripeCap := int(s.stripeCap.Load())
+
+	if pID < stripeCap {
+		// Fast path: lock-free read
+		return unsafe.Slice(s.block.Load(), stripeCap)[pID]
+	}
+	return s.getSlow(pID, stripeCap)
+}
+
+func (s *stripe) getSlow(pID, stripeCap int) *uint64 {
+	var block stripeArr
+
+	for {
+		if pID < stripeCap {
+			// Fast path: lock-free read
+			block = unsafe.Slice(s.block.Load(), stripeCap)
+			return block[pID]
+		}
+
+		// Slow path: grow
+		// Unpin from the P to grab the lock.
+		runtime_procUnpin()
+		s.mu.Lock()
+
+		// Check again under lock
+		stripeCap = int(s.stripeCap.Load())
+		if pID < stripeCap {
+			// Another goroutine must have grown the stripe before
+			// this goroutine obtained the lock. Release the lock
+			// and attempt to return the counter.
+			s.mu.Unlock()
+			// Pin to a P again and update pID before retrying
+			// the counter retrieval. The pID may have changed.
+			pID = runtime_procPin()
+			// Retry the counter retrieval.
+			continue
+		}
+		// Grow the stripe.
+		s.grow(pID)
+		s.mu.Unlock()
+
+		// pin to a P again and update pID before retrying
+		// the counter retrieval.
+		pID = runtime_procPin()
+	}
+}
+
+// grow the stripe to accommodate the given pID.
+// s.mu must be held. Must not be pinned to a P while growing.
+func (s *stripe) grow(pID int) {
+	oriStripeCap := s.stripeCap.Load()
+	block := unsafe.Slice(s.block.Load(), oriStripeCap)
+	targetStripeLen := max(runtime.GOMAXPROCS(0), pID)
+	newStripe := make(stripeArr, targetStripeLen)
+	// Copy existing shards over.
+	for idx := range len(block) {
+		newStripe[idx] = block[idx]
+	}
+	var cnt, oriCnt int
+	oriCnt = int(oriStripeCap)
+	for intPtr := range allocCounters(targetStripeLen) {
+		if cnt < oriCnt {
+			// skip over previously allocated ptr. Do
+			// not set pointers allocated to the wrong pID.
+			cnt++
+			continue
+		}
+		newStripe[cnt] = intPtr
+		cnt++
+	}
+	// block is always stored before stripeCap, and stripeCap is always
+	// loaded before block. Assuming that block can only grow
+	// then even if the reader sees an inconsistent block/stripeCap
+	// combination, the access is safe since the logical size of
+	// block will always be greater than or equal to the observed size
+	// of stripeCap.
+	s.block.Store(&newStripe[0])
+	s.stripeCap.Store(uint32(targetStripeLen))
+}
+
+// cap returns the capacity of the stripe.
+func (s *stripe) cap() int {
+	return int(s.stripeCap.Load())
+}
