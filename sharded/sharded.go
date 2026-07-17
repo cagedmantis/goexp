@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 )
 
 // Merger interface for the merge function.
@@ -19,10 +18,19 @@ type Merger[T any] interface {
 
 // Shard is a handle to all shards checked out from a [Sharded].
 type shard[T Merger[T]] struct {
-	value       T
-	element     *element[*shard[T]] // ptr to the associated list element.
-	dead        atomic.Bool
-	srcPid      int
+	value   T
+	element *element[*shard[T]] // ptr to the associated list element.
+	dead    atomic.Bool
+
+	// srcPid records the P slot this shard was last checked into. checkout
+	// and checkin write it while holding exclusive access to the shard (via
+	// the atomic pointer handoff on the cache slot), but UpdateEach reads it
+	// from a concurrently-running goroutine, via the shard list, without
+	// ever acquiring that same handoff first. That read only ever needs a
+	// hint of where to attempt its CAS -- a stale value just makes the CAS
+	// fail and the caller re-reads on retry -- but it does need the access
+	// itself to be race-free, hence atomic rather than a plain int.
+	srcPid      atomic.Int32
 	sourceCache atomic.Pointer[[]atomic.Pointer[shard[T]]]
 }
 
@@ -40,17 +48,17 @@ func (s *shard[T]) isDead() bool {
 }
 
 func (s *shard[T]) setCache(ca []atomic.Pointer[shard[T]]) {
-	*(*unsafe.Pointer)(unsafe.Pointer(&s.sourceCache)) = unsafe.Pointer(&ca)
+	s.sourceCache.Store(&ca)
 }
 
 func (s *shard[T]) cache() []atomic.Pointer[shard[T]] {
-	ptr := *(*unsafe.Pointer)(unsafe.Pointer(&s.sourceCache))
+	ptr := s.sourceCache.Load()
 
 	if ptr == nil {
 		return nil
 	}
 
-	return *(*[]atomic.Pointer[shard[T]])(ptr)
+	return *ptr
 }
 
 // Sharded is a pool of values that are optimistically processor-local.
@@ -149,7 +157,7 @@ func (s *Sharded[T]) UpdateEach(fn func(T) T) {
 				break
 			}
 			// lookup the shard in the cache
-			if ok := localCache[sh.srcPid].CompareAndSwap(sh, nil); !ok {
+			if ok := localCache[sh.srcPid.Load()].CompareAndSwap(sh, nil); !ok {
 				continue
 			}
 			// merge the two shards
@@ -181,7 +189,7 @@ func (s *Sharded[T]) checkin(sh *shard[T], ca []atomic.Pointer[shard[T]]) {
 		// pin the P
 		pid := runtime_procPin()
 
-		sh.srcPid = pid
+		sh.srcPid.Store(int32(pid))
 
 		// TODO sub-optimal. Needs a cleaner way of keeping track of origin cache.
 		if sh.cache() == nil {
@@ -229,7 +237,7 @@ func (s *Sharded[T]) checkout(ca []atomic.Pointer[shard[T]]) *shard[T] {
 
 	// shard exists
 	if existingShard != nil {
-		existingShard.srcPid = pid
+		existingShard.srcPid.Store(int32(pid))
 		return existingShard
 	}
 	sh := s.newBareShard()
@@ -241,7 +249,7 @@ func (s *Sharded[T]) checkout(ca []atomic.Pointer[shard[T]]) *shard[T] {
 	// TODO tweak
 	sh.setCache(ca)
 	s.muList.Unlock()
-	sh.srcPid = pid
+	sh.srcPid.Store(int32(pid))
 	sh.setCache(ca)
 	return sh
 }
