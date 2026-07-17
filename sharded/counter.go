@@ -11,39 +11,46 @@ import (
 	"sync/atomic"
 )
 
+// counterAccum is the Merger[T] implementation Counter shards across
+// Sharded's per-P slots.
+type counterAccum int64
+
+func (a counterAccum) Merge(b counterAccum) counterAccum {
+	return a + b
+}
+
 type Counter struct {
 	noCopy
 
-	cache *Spine
+	s *Sharded[counterAccum]
 }
 
 func NewCounter() *Counter {
 	return &Counter{
-		cache: NewSpine(),
+		s: NewSharded(func() counterAccum { return 0 }),
 	}
 }
 
+// Add adds delta to the counter's current-P shard.
 func (c *Counter) Add(delta int64) {
-	pid := runtime_procPin()
-	n := c.cache.Get(pid)
-	atomic.StoreInt64(n, *n+delta)
-	runtime_procUnpin()
+	c.s.Update(func(v counterAccum) counterAccum {
+		return v + counterAccum(delta)
+	})
 }
 
+// Get returns the value of the current-P shard only, without merging
+// contributions from other shards.
 func (c *Counter) Get() int64 {
-	pid := runtime_procPin()
-	n := *(c.cache.Get(pid))
-	runtime_procUnpin()
-	return n
+	var v counterAccum
+	c.s.Get(func(cv counterAccum) { v = cv })
+	return int64(v)
 }
 
+// Total returns the sum across all shards.
 func (c *Counter) Total() int64 {
-	var sum int64
-	for pid := range c.cache.Cap() {
-		n := c.cache.Get(pid)
-		sum += atomic.LoadInt64(n)
-	}
-	return sum
+	var sum counterAccum
+	c.s.GetEach(func(cv counterAccum) { sum += cv })
+	return int64(sum)
 }
 
 const (
