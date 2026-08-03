@@ -1,11 +1,13 @@
-// Copyright 2025 The Go Authors. All rights reserved.
+// Copyright 2026 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
 package sync
 
 import (
+	"runtime"
 	"testing"
+	"unsafe"
 )
 
 func TestStripeGet(t *testing.T) {
@@ -58,5 +60,34 @@ func TestStripeGrow(t *testing.T) {
 	want := uint64(initCap*2 + updCap*2)
 	if want != got {
 		t.Errorf("Total sum of values want %d, got %d", want, got)
+	}
+}
+
+// TestStripeGrow_PIDEqualsGOMAXPROCS demonstrates the bug that would occur if
+// stripe.grow used max(runtime.GOMAXPROCS(0), pID) instead of pID+1.
+// When a goroutine is pinned to a P whose ID is >= GOMAXPROCS (for example,
+// after GOMAXPROCS was dynamically reduced), targetStripeLen must be at least
+// pID+1 so that index pID is in bounds.
+func TestStripeGrow_PIDEqualsGOMAXPROCS(t *testing.T) {
+	oldProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(oldProcs)
+
+	s := new(stripe)
+	pID := runtime.GOMAXPROCS(0) // pID == 1, equal to current GOMAXPROCS
+
+	// Calling grow(pID) must grow the stripe capacity to at least pID+1
+	// so that index pID is in bounds.
+	// Without pID+1 in max(runtime.GOMAXPROCS(0), pID+1), targetStripeLen
+	// would evaluate to max(1, 1) = 1, leaving index 1 out of bounds.
+	s.grow(pID)
+
+	if cap := s.cap(); cap <= pID {
+		t.Fatalf("after grow(%d), cap = %d, want > %d", pID, cap, pID)
+	}
+
+	// Verify that the shard at index pID is allocated and accessible without panic.
+	block := unsafe.Slice(s.block.Load(), s.cap())
+	if block[pID] == nil {
+		t.Errorf("block[%d] is nil after grow", pID)
 	}
 }

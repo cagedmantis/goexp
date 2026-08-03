@@ -12,16 +12,22 @@ import (
 	"golang.org/x/sys/cpu"
 )
 
-// counterBlockLen is the number of int64 a block contains.
-const counterBlockLen = int(unsafe.Sizeof(cpu.CacheLinePad{}) / unsafe.Sizeof(uint64(0)))
+// cacheLineSize is used to prevent false sharing of cache lines.
+const cacheLineSize = max(unsafe.Sizeof(cpu.CacheLinePad{}), uintptr(64))
 
-// counterBlock contains a collection of int64 which fit into a cache line.
+// counterBlockLen is the number of uint64 values a block contains.
+// A block is sized to span exactly one cache line.
+const counterBlockLen = int(cacheLineSize / unsafe.Sizeof(uint64(0)))
+
+// counterBlock contains a collection of uint64 which fit into a cache line.
 // It is intended to be accessed by a single P.
 type counterBlock struct {
 	line [counterBlockLen]uint64
 }
 
-type counterBlocks []counterBlock // one block per P -  memBlocks.blocks[pID].line[memBlocksIndex]
+// counterBlocks holds one counterBlock per P. Element pID holds the counters
+// owned by P pID
+type counterBlocks []counterBlock
 
 var (
 	countBlockMu      sync.Mutex
@@ -35,13 +41,14 @@ func allocCounters(size int) iter.Seq[*uint64] {
 	countBlockMu.Lock()
 	defer countBlockMu.Unlock()
 
-	// When countBlocksActive == nil, the counter block has not been allocated yet.
-	// When size > len(countBlocksActive), the requested number of P's has changed and a new allocCounters
-	// should be allocated to accommodate the new P count.
-	// When countBlocksIndex == counterBlockLen all of the counterBlocks have been utilized and a new
-	// allocation needs to be made for the request.
-	if countBlocksActive == nil || size > len(countBlocksActive) || countBlocksIndex == counterBlockLen {
-		countBlocksActive = make(counterBlocks, size)
+	// A new counterBlocks is allocated when:
+	//   - size > len(countBlocksActive): the requested number of Ps has grown
+	//     (a nil countBlocksActive has length 0, so this also covers the
+	//     not-yet-allocated case).
+	//   - countBlocksIndex == counterBlockLen: every column of the current
+	//     block-set has been handed out.
+	if size > len(countBlocksActive) || countBlocksIndex == counterBlockLen {
+		countBlocksActive = newCounterBlocks(size)
 		countBlocksIndex = 0
 	}
 	iterCb := countBlocksActive
@@ -56,4 +63,20 @@ func allocCounters(size int) iter.Seq[*uint64] {
 			}
 		}
 	}
+}
+
+// newCounterBlocks allocates size cache-line-aligned blocks, one per P.
+//
+// Because the runtime allocator guarantees only 8-byte pointer alignment for slice
+// backing arrays, an unaligned block array could straddle cache lines and cause
+// false sharing between adjacent Ps. To guarantee cache-line alignment,
+// newCounterBlocks over-allocates by one block and reslices from the first
+// cache line boundary.
+func newCounterBlocks(size int) counterBlocks {
+	// Allocate size+1 blocks so there is always at least one cache line aligned window of length size.
+	buf := make(counterBlocks, size+1)
+	// Compute the byte offset to the next cache line boundary.
+	off := -uintptr(unsafe.Pointer(&buf[0])) & (cacheLineSize - 1)
+	// Return a slice of length size starting at the cache line aligned address within buf.
+	return unsafe.Slice((*counterBlock)(unsafe.Add(unsafe.Pointer(&buf[0]), off)), size)
 }

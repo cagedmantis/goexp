@@ -1,4 +1,4 @@
-// Copyright 2025 The Go Authors. All rights reserved.
+// Copyright 2026 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
@@ -26,7 +26,7 @@ func BenchmarkCounter(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=Add/value=int64/par=single", func(b *testing.B) {
-		c := sync.NewCounter[int64]()
+		var c sync.Counter[int64]
 		b.ResetTimer()
 		for range b.N {
 			c.Add(1)
@@ -42,7 +42,7 @@ func BenchmarkCounter(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=Add/value=float64/par=single", func(b *testing.B) {
-		c := sync.NewCounter[float64]()
+		var c sync.Counter[float64]
 		b.ResetTimer()
 		for range b.N {
 			c.Add(1)
@@ -59,7 +59,7 @@ func BenchmarkCounter(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=Value/value=int64/par=single", func(b *testing.B) {
-		c := sync.NewCounter[int64]()
+		var c sync.Counter[int64]
 		c.Add(1)
 		b.ResetTimer()
 		for range b.N {
@@ -77,7 +77,7 @@ func BenchmarkCounter(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=Value/value=float64/par=single", func(b *testing.B) {
-		c := sync.NewCounter[float64]()
+		var c sync.Counter[float64]
 		c.Add(1)
 		b.ResetTimer()
 		for range b.N {
@@ -99,7 +99,7 @@ func BenchmarkCounterParallel(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=Add/value=int64/par=multi", func(b *testing.B) {
-		c := sync.NewCounter[int64]()
+		var c sync.Counter[int64]
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
@@ -119,7 +119,7 @@ func BenchmarkCounterParallel(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=Add/value=float64/par=multi", func(b *testing.B) {
-		c := sync.NewCounter[float64]()
+		var c sync.Counter[float64]
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
@@ -139,7 +139,7 @@ func BenchmarkCounterParallel(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=Value/value=int64/par=multi", func(b *testing.B) {
-		c := sync.NewCounter[int64]()
+		var c sync.Counter[int64]
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
@@ -159,7 +159,7 @@ func BenchmarkCounterParallel(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=Value/value=float64/par=multi", func(b *testing.B) {
-		c := sync.NewCounter[float64]()
+		var c sync.Counter[float64]
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
@@ -185,7 +185,7 @@ func BenchmarkCounterMixed(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=value:add=1:99/value=int64/par=multi", func(b *testing.B) {
-		c := sync.NewCounter[int64]()
+		var c sync.Counter[int64]
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
@@ -213,7 +213,7 @@ func BenchmarkCounterMixed(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=value:add=1:99/value=float64/par=multi", func(b *testing.B) {
-		c := sync.NewCounter[float64]()
+		var c sync.Counter[float64]
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
@@ -241,7 +241,7 @@ func BenchmarkCounterMixed(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=value:add=10:90/value=int64/par=multi", func(b *testing.B) {
-		c := sync.NewCounter[int64]()
+		var c sync.Counter[int64]
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
@@ -269,7 +269,7 @@ func BenchmarkCounterMixed(b *testing.B) {
 	})
 
 	b.Run("impl=counter/op=value:add=10:90/value=float64/par=multi", func(b *testing.B) {
-		c := sync.NewCounter[float64]()
+		var c sync.Counter[float64]
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
@@ -286,7 +286,7 @@ func BenchmarkCounterMixed(b *testing.B) {
 func newCounters[T int64 | float64](n int) []*sync.Counter[T] {
 	c := make([]*sync.Counter[T], n)
 	for idx := range n {
-		c[idx] = sync.NewCounter[T]()
+		c[idx] = &sync.Counter[T]{}
 	}
 	return c
 }

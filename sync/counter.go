@@ -1,4 +1,4 @@
-// Copyright 2025 The Go Authors. All rights reserved.
+// Copyright 2026 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
@@ -6,27 +6,28 @@ package sync
 
 import (
 	"sync/atomic"
-	"unsafe" // also needed for go:linkname
+	"unsafe" // also required for go:linkname below
 )
 
-// Counter assumes that writes are frequent and reads are relatively
-// infrequent. Writes are simple updates and remain fast even under
+// Counter is an int64, uint64, or float64 counter that is optimized for
+// concurrent use. It is optimized for frequent writes and relatively
+// infrequent reads. Writes are simple updates and remain fast even under
 // many concurrent operations. Reads are slower and take time
 // proportional to GOMAXPROCS.
 //
-// The zero value is not usable; construct a Counter with NewCounter.
-type Counter[T float64 | int64] struct {
-	cache *stripe
-}
-
-// NewCounter returns a new Counter.
-func NewCounter[T float64 | int64]() *Counter[T] {
-	return &Counter[T]{
-		cache: newStripe(),
-	}
+// The zero value is a valid, ready-to-use Counter. A Counter must not be
+// copied after first use.
+type Counter[T float64 | int64 | uint64] struct {
+	cache stripe
 }
 
 // Add adds delta to the counter.
+//
+// Add does NOT establish a happens-before relationship
+// between the calling goroutine and other goroutines executing Add or Value.
+// Callers must not rely on Add as a memory barrier or synchronization primitive
+// to publish or synchronize access to other non-counter memory mutations.
+// Overflow wraps around.
 //
 //go:norace
 func (c *Counter[T]) Add(delta T) {
@@ -42,19 +43,20 @@ func (c *Counter[T]) Add(delta T) {
 
 // Value returns the current total value of the counter.
 // Value takes time proportional to GOMAXPROCS.
-// It does not provide a snapshot consistent view:
+//
 // The value returned by Value should be considered approximate while there
-// are concurrent writers. In more specific terms, it's not guaranteed to
-// represent a consistent snapshot of the underlying state, unless the caller
-// can guarantee that there are no concurrent writers to the counter.
+// are concurrent writers: it sums the per-P shards one at a time without
+// pausing writers, so the total need not equal the counter's value at any
+// single instant. It is exact only if the caller can guarantee there are no
+// concurrent writers to the counter.
 func (c *Counter[T]) Value() T {
 	var sum T
-	stripe := c.cache
+	stripe := &c.cache
 	stripeCap := int(stripe.stripeCap.Load())
 	block := unsafe.Slice(stripe.block.Load(), stripeCap)
 
 	// Iterate over all shards directly.
-	for i := 0; i < stripeCap; i++ {
+	for i := range stripeCap {
 		n := block[i]
 		// Use atomic load to ensure we read a consistent snapshot of the shard.
 		v := atomic.LoadUint64((*uint64)(unsafe.Pointer(n)))

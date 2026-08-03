@@ -1,4 +1,4 @@
-// Copyright 2025 The Go Authors. All rights reserved.
+// Copyright 2026 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
@@ -12,13 +12,26 @@ import (
 )
 
 // stripeArr is the slice of pointers to uint64. Each index in the slice
-// corresponds to an uint64 which should only be modified by a single P. Each
+// corresponds to a uint64 which should only be modified by a single P. Each
 // uint64 is stored in a counterBlock of memory that is associated with a unique P.
-// The stripeArr contains values for a counter that span multiple different counterBlocks.
+// The stripe block contains values for a counter that span multiple different counterBlocks.
 type stripeArr []*uint64
 
 // stripe handles the dynamic growth of the sharded counters.
 // It can only grow.
+//
+// Synchronization protocol:
+//   - mu serializes growth only (grow, and the check-then-grow in getSlow).
+//     Readers on the fast path never take mu.
+//   - block and stripeCap are published atomically. grow stores block before
+//     stripeCap; readers (get/getSlow/Value) load stripeCap before block.
+//     Because block only ever grows and always preserves its existing prefix,
+//     a reader may observe a smaller stripeCap paired with a larger block, but
+//     never the reverse. Slicing block to stripeCap is therefore always in
+//     bounds and yields stable per-index pointers.
+//
+// The zero value is a valid, empty stripe (stripeCap 0, nil block); the first
+// get for any pID takes the slow path and grows it.
 type stripe struct {
 	mu sync.Mutex // serializes stripe growth
 
@@ -57,6 +70,10 @@ func (s *stripe) get(pID int) *uint64 {
 	return s.getSlow(pID, stripeCap)
 }
 
+// getSlow is the slow path to returning a counter associated
+// with the current P. This is called when the stripe capacity
+// needs to grow. The caller must have the current P pinned
+// (runtime_procPin).
 func (s *stripe) getSlow(pID, stripeCap int) *uint64 {
 	var block stripeArr
 
@@ -85,8 +102,10 @@ func (s *stripe) getSlow(pID, stripeCap int) *uint64 {
 			// Retry the counter retrieval.
 			continue
 		}
-		// Grow the stripe.
+		// Grow the stripe, then refresh the local capacity so the retry
+		// below can usually take the fast path without re-locking.
 		s.grow(pID)
+		stripeCap = int(s.stripeCap.Load())
 		s.mu.Unlock()
 
 		// pin to a P again and update pID before retrying
@@ -100,7 +119,7 @@ func (s *stripe) getSlow(pID, stripeCap int) *uint64 {
 func (s *stripe) grow(pID int) {
 	oriStripeCap := s.stripeCap.Load()
 	block := unsafe.Slice(s.block.Load(), oriStripeCap)
-	targetStripeLen := max(runtime.GOMAXPROCS(0), pID)
+	targetStripeLen := max(runtime.GOMAXPROCS(0), pID+1)
 	newStripe := make(stripeArr, targetStripeLen)
 	// Copy existing shards over.
 	for idx := range len(block) {

@@ -1,4 +1,4 @@
-// Copyright 2025 The Go Authors. All rights reserved.
+// Copyright 2026 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
@@ -13,7 +13,7 @@ import (
 
 func TestCounterAddInt64(t *testing.T) {
 	t.Run("single goroutine add", func(t *testing.T) {
-		c := NewCounter[int64]()
+		var c Counter[int64]
 		var want int64 = 100000
 		for range want {
 			c.Add(1)
@@ -24,7 +24,7 @@ func TestCounterAddInt64(t *testing.T) {
 	})
 
 	t.Run("GOMAXPROCS goroutines adding", func(t *testing.T) {
-		c := NewCounter[int64]()
+		var c Counter[int64]
 		var want int64 = 100000
 		cpus := int64(runtime.GOMAXPROCS(0))
 		var wg sync.WaitGroup
@@ -46,7 +46,7 @@ func TestCounterAddInt64(t *testing.T) {
 	})
 
 	t.Run("GOMAXPROCS multiple goroutines adding", func(t *testing.T) {
-		c := NewCounter[int64]()
+		var c Counter[int64]
 		var want int64 = 100000
 		cpus := int64(runtime.GOMAXPROCS(0) * 4)
 		var wg sync.WaitGroup
@@ -74,7 +74,7 @@ func TestCountersAddInt64(t *testing.T) {
 		singleCounter := func() {
 			defer wg.Done()
 
-			c := NewCounter[int64]()
+			var c Counter[int64]
 			var want int64 = 100000
 			for range want {
 				c.Add(1)
@@ -95,7 +95,7 @@ func TestCountersAddInt64(t *testing.T) {
 		singleCounter := func() {
 			defer wg.Done()
 
-			c := NewCounter[int64]()
+			var c Counter[int64]
 			var want int64 = 100000
 			cpus := int64(runtime.GOMAXPROCS(0))
 			var iwg sync.WaitGroup
@@ -126,7 +126,7 @@ func TestCountersAddInt64(t *testing.T) {
 		singleCounter := func() {
 			defer wg.Done()
 
-			c := NewCounter[int64]()
+			var c Counter[int64]
 			var want int64 = 100000
 			cpus := int64(runtime.GOMAXPROCS(0) * 4)
 			var iwg sync.WaitGroup
@@ -156,7 +156,7 @@ func TestCountersAddInt64(t *testing.T) {
 
 func TestCounterAddFloat64(t *testing.T) {
 	t.Run("single goroutine add", func(t *testing.T) {
-		c := NewCounter[float64]()
+		var c Counter[float64]
 		var want int64 = 100000
 		for range want {
 			c.Add(1)
@@ -167,7 +167,7 @@ func TestCounterAddFloat64(t *testing.T) {
 	})
 
 	t.Run("GOMAXPROCS goroutines adding", func(t *testing.T) {
-		c := NewCounter[float64]()
+		var c Counter[float64]
 		var want int64 = 100000
 		cpus := int64(runtime.GOMAXPROCS(0))
 		var wg sync.WaitGroup
@@ -189,7 +189,7 @@ func TestCounterAddFloat64(t *testing.T) {
 	})
 
 	t.Run("GOMAXPROCS multiple goroutines adding", func(t *testing.T) {
-		c := NewCounter[float64]()
+		var c Counter[float64]
 		var want int64 = 100000
 		cpus := int64(runtime.GOMAXPROCS(0) * 4)
 		var wg sync.WaitGroup
@@ -217,7 +217,7 @@ func TestCountersAddFloat64(t *testing.T) {
 		singleCounter := func() {
 			defer wg.Done()
 
-			c := NewCounter[float64]()
+			var c Counter[float64]
 			var want int64 = 100000
 			for range want {
 				c.Add(1)
@@ -238,7 +238,7 @@ func TestCountersAddFloat64(t *testing.T) {
 		singleCounter := func() {
 			defer wg.Done()
 
-			c := NewCounter[float64]()
+			var c Counter[float64]
 			var want int64 = 100000
 			cpus := int64(runtime.GOMAXPROCS(0))
 			var iwg sync.WaitGroup
@@ -269,7 +269,7 @@ func TestCountersAddFloat64(t *testing.T) {
 		singleCounter := func() {
 			defer wg.Done()
 
-			c := NewCounter[float64]()
+			var c Counter[float64]
 			var want int64 = 100000
 			cpus := int64(runtime.GOMAXPROCS(0) * 4)
 			var iwg sync.WaitGroup
