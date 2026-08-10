@@ -9,6 +9,7 @@ import (
 	"runtime"
 	stdsync "sync"
 	"testing"
+	"unsafe"
 )
 
 // The benchmarks in this file mirror the standard library's sync package
@@ -272,6 +273,57 @@ func BenchmarkRWMutexWriteLatency(b *testing.B) {
 			})
 		})
 	}
+}
+
+// BenchmarkRWMutexMemory reports the heap cost of one lock instance, in
+// bytes, after the lazily allocated state each implementation builds on first
+// use has been forced into existence.
+//
+// This exists because the designs differ most in memory, and every other
+// benchmark here measures time. A per-P reader count costs O(GOMAXPROCS)
+// words per instance; [BravoRWMutex] costs a fixed handful because every lock
+// in the process shares one table. That difference is the entire reason BRAVO
+// is worth having, and it is invisible to a throughput benchmark.
+//
+// The figure is a delta of runtime.MemStats across allocating many locks and
+// touching each once, so it includes lazily allocated side structures but not
+// the shared table (correctly - that is a fixed 64 KiB no matter how many
+// locks exist).
+func BenchmarkRWMutexMemory(b *testing.B) {
+	const numLocks = 4096
+	forEachImplBench(b, func(b *testing.B, impl rwImpl) {
+		var total float64
+		rounds := 0
+		for b.Loop() {
+			var before, after runtime.MemStats
+			b.StopTimer()
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			b.StartTimer()
+
+			locks := make([]rwMutex, numLocks)
+			for i := range locks {
+				locks[i] = impl.new()
+				// Force lazy initialization of per-lock side structures.
+				locks[i].RLock()
+				locks[i].RUnlock()
+			}
+
+			b.StopTimer()
+			runtime.ReadMemStats(&after)
+			runtime.KeepAlive(locks)
+			// Subtract the []rwMutex backing array and its interface boxes,
+			// which are an artifact of measuring through an interface rather
+			// than a property of any implementation.
+			overhead := uint64(numLocks) * uint64(unsafe.Sizeof(rwMutex(nil)))
+			total += float64(after.TotalAlloc-before.TotalAlloc-overhead) / float64(numLocks)
+			rounds++
+			b.StartTimer()
+		}
+		if rounds > 0 {
+			b.ReportMetric(total/float64(rounds), "B/lock")
+		}
+	})
 }
 
 // BenchmarkRWMutexManyLocks measures the per-instance cost of holding many

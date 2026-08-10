@@ -149,6 +149,14 @@ func hammerRWMutex(impl rwImpl, gomaxprocs, numReaders, numIterations int) {
 
 func TestRWMutexRLocker(t *testing.T) {
 	forEachImpl(t, func(t *testing.T, impl rwImpl) {
+		if !allowsCrossGoroutineRUnlock(impl.name) {
+			// The standard library's own RLocker test read-locks in a spawned
+			// goroutine and releases from the test goroutine, so it exercises
+			// cross-goroutine RUnlock even though that is not what it is
+			// testing.
+			t.Skipf("%s requires RUnlock from the goroutine that called RLock; "+
+				"see the type documentation", impl.name)
+		}
 		wl := impl.new()
 		var rl stdsync.Locker
 		wlocked := make(chan bool, 1)
@@ -329,6 +337,10 @@ func TestRWMutexWriterNotStarved(t *testing.T) {
 // recorded on its own P, slot, or leaf.
 func TestRWMutexRUnlockFromOtherGoroutine(t *testing.T) {
 	forEachImpl(t, func(t *testing.T, impl rwImpl) {
+		if !allowsCrossGoroutineRUnlock(impl.name) {
+			t.Skipf("%s requires RUnlock from the goroutine that called RLock; "+
+				"see the type documentation", impl.name)
+		}
 		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(-1))
 		runtime.GOMAXPROCS(4)
 

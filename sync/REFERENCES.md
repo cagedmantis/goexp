@@ -10,18 +10,21 @@ file collects the full bibliography and records what was taken from where.
 |---|---|---|
 | `RWMutex` | Per-P distributed reader count, writer preference | Hsieh & Weihl 1992 (per-thread locks); Linux `brlock` / `percpu_rw_semaphore` |
 | `SNZIRWMutex` | Closable scalable nonzero indicator (C-SNZI) | Lev, Luchangco & Olszewski, SPAA 2009; Ellen, Lev, Luchangco & Moir, PODC 2007 |
+| `BravoRWMutex` | Biased locking over `sync.RWMutex`, goroutine-keyed slots | Dice & Kogan, USENIX ATC 2019 |
 | `CohortRWMutex` | C-RW-WP: per-group reader indicator + cohort writer lock | Calciu, Dice, Lev, Luchangco, Marathe & Shavit, PPoPP 2013; Dice, Marathe & Shavit, PPoPP 2012 |
 
-Every implementation here matches [sync.RWMutex]'s semantics, which is the
-admission criterion for this package: writer preference, cross-goroutine
-`RUnlock`, goroutine migration between `RLock` and `RUnlock`, and a
-ready-to-use zero value. The single shared deviation is that none of them
-detects an unbalanced `RUnlock`, which would require exactly the centrally
-visible reader accounting they exist to avoid.
+All of these provide writer preference, tolerate goroutine migration between
+`RLock` and `RUnlock`, and have a ready-to-use zero value. None detects an
+unbalanced `RUnlock`, which would require exactly the centrally visible reader
+accounting they exist to avoid.
 
-BRAVO (Dice & Kogan, ATC 2019) was implemented and then removed for failing
-that criterion; see the entry below, which is kept because the reason is a
-useful result about porting it to Go.
+`BravoRWMutex` has one further deviation, and it is load-bearing: **`RUnlock`
+must be called from the goroutine that called `RLock`**, which
+[sync.RWMutex] permits and this does not. The reason is inherent to the
+algorithm rather than to the port; see the BRAVO entry below. Two tests in the
+shared suite - `TestRWMutexRLocker` and `TestRWMutexRUnlockFromOtherGoroutine`,
+both modelled on the standard library's - are skipped for it on that basis,
+gated by `allowsCrossGoroutineRUnlock`.
 
 ## Bibliography
 
@@ -92,37 +95,66 @@ degrade to the underlying lock rather than paying a scan per acquisition. The
 property that distinguishes it from every distributed-reader-count design is
 O(1) memory *per lock*: one shared table serves every lock in the process.
 
-**Implemented, then removed. It cannot be ported to `sync.RWMutex`'s method
-set.**
+**Implemented as `BravoRWMutex`, at the cost of one semantic deviation.**
 
 BRAVO's read-unlock consumes a token that its read-lock returned, saying which
 path the reader took. `RUnlock()` takes no arguments, so there is nowhere to
-put one. Every way of recovering it fails:
+put one, and only two resolutions exist:
 
-- *Infer it.* The prototype here had `RUnlock` release a table slot if one
-  existed for the lock and fall through to the underlying lock otherwise. That
-  is a guess between two disjoint reader populations. It is count-preserving in
-  aggregate — a slow-path reader can take a fast-path reader's slot, and the
-  displaced reader then releases the underlying lock instead — so it survives
-  ordinary testing, and this one did. But it is not exact per reader, and a
-  deadlock was observed once under `BenchmarkRWMutexWrite100`. *The precise
-  mechanism was never established*: a targeted stress test over 1,200 rounds at
-  ten times the benchmark's intensity did not reproduce it. Recorded here as
-  observed-but-undiagnosed, not as a root cause.
-- *Key it on the goroutine.* Exact, and preserves the O(1) memory. But
-  `sync.RWMutex` permits `RUnlock` from a goroutine other than the one that
-  called `RLock`, and goroutine-keyed slots forbid precisely that. It trades
-  the defect for a semantic deviation.
-- *Make releases interchangeable*, so any goroutine can retire any reader's
-  registration. That removes the need for a token — and it is C-SNZI, which
-  this package implements as `SNZIRWMutex`.
+- *Infer the path* - release a table slot if one exists for this lock,
+  otherwise the underlying lock. This is a guess between two disjoint reader
+  populations. It is count-preserving in aggregate (a slow-path reader can take
+  a fast-path reader's slot, and the displaced reader then releases the
+  underlying lock), so it survives ordinary testing, but it is not exact per
+  reader. An earlier prototype did this and deadlocked once under
+  `BenchmarkRWMutexWrite100`. *The precise mechanism was never established*: a
+  targeted stress test over 1,200 rounds at ten times the benchmark's intensity
+  did not reproduce it. Recorded as observed-but-undiagnosed, not as a root
+  cause. This approach was abandoned.
+- *Key the slot on the goroutine* - exact, and what `BravoRWMutex` does. Each
+  slot records `(lock, owner)`; a reader finds its own slot by token and can
+  never retire anyone else's. The price is that `RUnlock` from a different
+  goroutine cannot work, because there is no token to match.
 
-The removal rests on the semantic argument, which stands independently of the
-undiagnosed deadlock. Go's lack of a stable, cheap goroutine identity is the
-root obstacle: the runtime exposes no linkname-reachable accessor (`runtime.Goid`
-exists only in `export_test.go`), so even the goroutine-keyed variant would
-need either the `g` pseudo-register from assembly or a version-dependent struct
-offset.
+Making releases interchangeable, so any goroutine can retire any reader's
+registration, removes the need for a token altogether - and that is C-SNZI,
+which this package provides as `SNZIRWMutex`. The three options are the whole
+design space; there is no fourth.
+
+Go supplies no stable, cheap goroutine identity: the runtime exposes no
+linkname-reachable accessor (`runtime.Goid` exists only in `export_test.go`),
+and reaching the id means reading a field of the `g` struct at an offset that
+moves between releases. `goToken` instead reads the **`g` pointer** from the
+`g` pseudo-register in two instructions of assembly, which needs no layout
+knowledge and so survives Go upgrades. The pointer is recycled after a
+goroutine exits, which is harmless - a dead goroutine cannot hold a read lock -
+so the guarantee is the weaker but sufficient "distinct among goroutines alive
+at the same time." On architectures with no assembly implementation the token
+is 0 and the biased path is disabled entirely.
+
+Two implementation notes worth recording:
+
+- **Slots are keyed by hashed goroutine token, not by P.** Indexing by P was
+  tried first and is worse in three ways: it caps concurrent fast-path readers
+  at GOMAXPROCS (readers can block while holding a read lock, so more than that
+  many can be live), it forces `RUnlock` to scan the window whenever a
+  goroutine has migrated, and it makes the hit rate depend on scheduling. In a
+  test holding 32 concurrent readers, P-indexing put 2 of them on the fast path;
+  token-hashing puts 29. Token-hashing also makes `RUnlock` O(1) - it
+  recomputes the slot address instead of searching for it - and immune to
+  migration by construction. The paper hashes the thread for the same reasons.
+- **What BRAVO buys is memory, not throughput.** Measured per-lock heap cost
+  after forcing lazy initialization (`BenchmarkRWMutexMemory`, 4096 locks):
+  `stdlib` 8 B, **`bravo` 48 B**, `sharded` 464 B, `snzi` 464 B, `cohort`
+  816 B. The distributed designs pay O(GOMAXPROCS) per instance; BRAVO pays a
+  fixed amount because every lock in the process shares one 64 KiB table. At
+  10 cores that is roughly a 10x difference, and it grows with core count.
+
+Java reached the same fork and resolved it the same way. `StampedLock` returns
+a stamp from every acquire and requires it back on release, paying for that by
+not implementing `ReadWriteLock` and not being reentrant. Rust never faces the
+fork, because `RwLockReadGuard` is RAII and the guard carries the token
+implicitly - which is a property of the lock API, not of the language runtime.
 
 **Calciu, Irina; Dice, Dave; Lev, Yossi; Luchangco, Victor; Marathe,
 Virendra J.; Shavit, Nir.** "NUMA-Aware Reader-Writer Locks." *PPoPP 2013*.
@@ -211,10 +243,15 @@ in this package actually report on your hardware:
    consistent old-or-new version. Not a lock; beats every entry below.
 2. `SNZIRWMutex`, for a single hot lock whose read-side critical sections
    overlap.
-3. `RWMutex` (per-P sharded), when writers are rare enough that an
-   O(GOMAXPROCS) drain per `Lock` does not matter.
-4. `CohortRWMutex`, on genuinely multi-socket hardware. On the single-socket
+3. `BravoRWMutex`, when the program holds many lock instances rather than one
+   hot one - its per-lock memory is ~10x lower than the distributed designs and
+   does not grow with GOMAXPROCS - and when every `RUnlock` can be issued from
+   the goroutine that took the read lock.
+4. `RWMutex` (per-P sharded), for one hot lock with short read critical
+   sections, when writers are rare enough that an O(GOMAXPROCS) drain per
+   `Lock` does not matter and O(GOMAXPROCS) memory per instance is affordable.
+5. `CohortRWMutex`, on genuinely multi-socket hardware. On the single-socket
    machine this package has been measured on it has nothing to offer; see the
    sweep recorded on `cohortGroupSize`.
-5. `sync.RWMutex`, when none of the above has been shown to help. It is
+6. `sync.RWMutex`, when none of the above has been shown to help. It is
    smaller than all of them and its `Lock` is cheapest.

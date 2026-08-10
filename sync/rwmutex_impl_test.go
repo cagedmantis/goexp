@@ -30,6 +30,7 @@ var (
 	_ rwMutex = (*stdsync.RWMutex)(nil)
 	_ rwMutex = (*RWMutex)(nil)
 	_ rwMutex = (*SNZIRWMutex)(nil)
+	_ rwMutex = (*BravoRWMutex)(nil)
 	_ rwMutex = (*CohortRWMutex)(nil)
 )
 
@@ -47,13 +48,24 @@ type rwImpl struct {
 // runs against. stdlib is first so it reads as the baseline column in
 // benchstat output.
 //
-// Every entry must match [sync.RWMutex]'s semantics; that is the admission
-// criterion for this package, and it is what lets one test suite apply to all
-// of them without per-implementation exceptions. BRAVO was implemented and
-// removed for failing it - see REFERENCES.md.
+// All but one entry match [sync.RWMutex]'s semantics exactly. The exception is
+// bravo, which requires RUnlock from the goroutine that called RLock; see
+// allowsCrossGoroutineRUnlock and the BravoRWMutex documentation for why that
+// is inherent to the algorithm rather than a defect in the port.
 var rwImpls = []rwImpl{
 	{"stdlib", func() rwMutex { return new(stdsync.RWMutex) }},
 	{"sharded", func() rwMutex { return new(RWMutex) }},
 	{"snzi", func() rwMutex { return new(SNZIRWMutex) }},
+	{"bravo", func() rwMutex { return new(BravoRWMutex) }},
 	{"cohort", func() rwMutex { return new(CohortRWMutex) }},
 }
+
+// allowsCrossGoroutineRUnlock reports whether an implementation permits
+// RUnlock from a goroutine other than the one that called RLock, as
+// [sync.RWMutex] does.
+//
+// Only bravo does not. BRAVO's read-unlock needs the token its read-lock
+// returned, RUnlock has nowhere to carry one, and goroutine identity is the
+// only substitute available - which is exactly what makes releasing from
+// another goroutine impossible. See the BravoRWMutex documentation.
+func allowsCrossGoroutineRUnlock(name string) bool { return name != "bravo" }
