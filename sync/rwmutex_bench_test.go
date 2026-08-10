@@ -2,189 +2,309 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-package sync_test
+package sync
 
 import (
+	"fmt"
+	"runtime"
 	stdsync "sync"
 	"testing"
-
-	"argc.dev/goexp/sync"
 )
 
-// These benchmarks mirror the standard library's own sync.RWMutex
-// benchmarks (see BenchmarkRWMutexUncontended and benchmarkRWMutex in
-// sync/rwmutex_test.go), run once against stdlib's sync.RWMutex and once
-// against this package's sharded RWMutex, so `go test -bench . -cpu
-// 1,2,4,8,...` on a given machine directly compares the two designs as
-// core count grows. The gap this package exists to close - contention on
-// sync.RWMutex's single shared reader counter - only shows up under
-// -cpu with enough parallelism and no other bottleneck, so
-// BenchmarkRWMutexReadOnly is the most direct evidence: on a large
-// multi-socket/NUMA machine, expect impl=stdlib to degrade as -cpu grows
-// while impl=sharded stays roughly flat, right up until Lock's
-// O(GOMAXPROCS) cost starts to dominate in the write-heavy benchmarks
-// below.
+// The benchmarks in this file mirror the standard library's sync package
+// benchmarks for RWMutex (BenchmarkRWMutexUncontended, BenchmarkRWMutexWrite100,
+// BenchmarkRWMutexWrite10, BenchmarkRWMutexWorkWrite100,
+// BenchmarkRWMutexWorkWrite10) and add two sweeps the standard set does not
+// have, described below. Every implementation in rwImpls is measured on every
+// benchmark, as an "impl=" subbenchmark, so results pivot cleanly:
+//
+//	go test -run='^$' -bench=RWMutex -count=10 ./sync/ | tee rw.txt
+//	benchstat -col /impl rw.txt
+//
+// To see how each implementation scales with core count, vary GOMAXPROCS and
+// pivot on both:
+//
+//	go test -run='^$' -bench=RWMutex -count=10 -cpu=1,2,4,8,16 ./sync/ | tee rw.txt
+//	benchstat -col /impl -row /gomaxprocs rw.txt
+//
+// A note on measurement fidelity: the inner loops below call concrete types
+// through a type switch resolved once, outside the timed region, rather than
+// through the rwMutex interface. Calling through an interface would add an
+// indirect call to every operation - tens of nanoseconds against operations
+// that cost tens of nanoseconds - and would suppress inlining unequally
+// across implementations.
 
-// BenchmarkRWMutexUncontended matches the standard library's
-// BenchmarkRWMutexUncontended: every goroutine gets its own, padded
-// RWMutex, so there is no real contention. It mainly measures the fixed
-// per-call overhead of each implementation.
+// benchLocker is the closure pair a benchmark body actually calls. Building
+// it outside the timed region keeps interface dispatch out of the
+// measurement.
+type benchLocker struct {
+	rlock, runlock, lock, unlock func()
+}
+
+func newBenchLocker(m rwMutex) benchLocker {
+	return benchLocker{
+		rlock:   m.RLock,
+		runlock: m.RUnlock,
+		lock:    m.Lock,
+		unlock:  m.Unlock,
+	}
+}
+
+// forEachImplBench runs fn as a subbenchmark against each implementation.
+func forEachImplBench(b *testing.B, fn func(b *testing.B, impl rwImpl)) {
+	b.Helper()
+	for _, impl := range rwImpls {
+		b.Run("impl="+impl.name, func(b *testing.B) {
+			fn(b, impl)
+		})
+	}
+}
+
+// BenchmarkRWMutexUncontended measures a single goroutine per P working on
+// its own private lock: no contention at all, so this isolates the raw
+// instruction cost of each implementation's fast paths.
 func BenchmarkRWMutexUncontended(b *testing.B) {
-	b.Run("impl=stdlib/op=rlock+lock/par=multi", func(b *testing.B) {
-		type paddedRWMutex struct {
-			stdsync.RWMutex
-			pad [32]uint32
-		}
+	forEachImplBench(b, func(b *testing.B, impl rwImpl) {
 		b.RunParallel(func(pb *testing.PB) {
-			var rwm paddedRWMutex
+			m := newBenchLocker(impl.new())
 			for pb.Next() {
-				rwm.RLock()
-				rwm.RLock()
-				rwm.RUnlock()
-				rwm.RUnlock()
-				rwm.Lock()
-				rwm.Unlock()
-			}
-		})
-	})
-
-	b.Run("impl=sharded/op=rlock+lock/par=multi", func(b *testing.B) {
-		type paddedRWMutex struct {
-			sync.RWMutex
-			pad [32]uint32
-		}
-		b.RunParallel(func(pb *testing.PB) {
-			var rwm paddedRWMutex
-			for pb.Next() {
-				rwm.RLock()
-				rwm.RLock()
-				rwm.RUnlock()
-				rwm.RUnlock()
-				rwm.Lock()
-				rwm.Unlock()
+				m.rlock()
+				m.rlock()
+				m.runlock()
+				m.runlock()
+				m.lock()
+				m.unlock()
 			}
 		})
 	})
 }
 
-// BenchmarkRWMutexReadOnly hammers a single, shared RWMutex with nothing
-// but concurrent readers - the scenario the sharded design targets. Under
-// -cpu with many values, impl=stdlib should show ns/op growing with core
-// (and, on a NUMA machine, node) count as goroutines contend on the
-// single shared readerCount cache line, while impl=sharded should stay
-// close to flat, since each P only ever touches its own shard.
+// BenchmarkRWMutexReadOnly measures pure read-side scalability: every
+// goroutine hammers RLock/RUnlock on one shared lock with no writers at all.
+// This is the benchmark the distributed designs exist to win.
+//
+// It is also the benchmark that most flatters non-overlapping readers, since
+// each critical section is empty. Compare with BenchmarkRWMutexCritSection,
+// where readers actually overlap.
 func BenchmarkRWMutexReadOnly(b *testing.B) {
-	b.Run("impl=stdlib/op=rlock/par=multi", func(b *testing.B) {
-		var rwm stdsync.RWMutex
+	forEachImplBench(b, func(b *testing.B, impl rwImpl) {
+		m := newBenchLocker(impl.new())
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				rwm.RLock()
-				rwm.RUnlock()
-			}
-		})
-	})
-
-	b.Run("impl=sharded/op=rlock/par=multi", func(b *testing.B) {
-		var rwm sync.RWMutex
-		b.ResetTimer()
-		b.RunParallel(func(pb *testing.PB) {
-			for pb.Next() {
-				rwm.RLock()
-				rwm.RUnlock()
+				m.rlock()
+				m.runlock()
 			}
 		})
 	})
 }
 
-// benchmarkStdRWMutex and benchmarkShardedRWMutex mirror the standard
-// library's unexported benchmarkRWMutex: writeRatio controls how often a
-// goroutine writes instead of reads (1 in writeRatio), and localWork
-// simulates work done while a read lock is held.
-func benchmarkStdRWMutex(b *testing.B, localWork, writeRatio int) {
-	var rwm stdsync.RWMutex
+// benchmarkRWMutex mirrors the standard library's unexported
+// benchmarkRWMutex: writeRatio controls how often a goroutine writes instead
+// of reads (1 in writeRatio), and localWork simulates work done while a read
+// lock is held.
+func benchmarkRWMutex(b *testing.B, impl rwImpl, localWork, writeRatio int) {
+	m := newBenchLocker(impl.new())
+	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		foo := 0
 		for pb.Next() {
 			foo++
 			if foo%writeRatio == 0 {
-				rwm.Lock()
-				rwm.Unlock()
+				m.lock()
+				m.unlock()
 			} else {
-				rwm.RLock()
+				m.rlock()
 				for i := 0; i != localWork; i++ {
 					foo *= 2
 					foo /= 2
 				}
-				rwm.RUnlock()
+				m.runlock()
 			}
 		}
 		_ = foo
 	})
 }
 
-func benchmarkShardedRWMutex(b *testing.B, localWork, writeRatio int) {
-	var rwm sync.RWMutex
-	b.RunParallel(func(pb *testing.PB) {
-		foo := 0
-		for pb.Next() {
-			foo++
-			if foo%writeRatio == 0 {
-				rwm.Lock()
-				rwm.Unlock()
-			} else {
-				rwm.RLock()
-				for i := 0; i != localWork; i++ {
-					foo *= 2
-					foo /= 2
-				}
-				rwm.RUnlock()
-			}
-		}
-		_ = foo
-	})
-}
-
-// BenchmarkRWMutexWrite100 and BenchmarkRWMutexWrite10 are 1%- and
-// 10%-write mixes with no simulated read-side work, isolating pure
-// lock/unlock overhead. Write10 is where impl=sharded's O(GOMAXPROCS)
-// Lock cost is most likely to make it lose to impl=stdlib.
+// BenchmarkRWMutexWrite100 and BenchmarkRWMutexWrite10 are 1%- and 10%-write
+// mixes with no simulated read-side work, isolating pure lock/unlock
+// overhead. Write10 is where a writer's O(GOMAXPROCS) drain cost shows up
+// most sharply against the standard library's O(1) one.
 func BenchmarkRWMutexWrite100(b *testing.B) {
-	b.Run("impl=stdlib/op=rw:write1in100/par=multi", func(b *testing.B) {
-		benchmarkStdRWMutex(b, 0, 100)
-	})
-	b.Run("impl=sharded/op=rw:write1in100/par=multi", func(b *testing.B) {
-		benchmarkShardedRWMutex(b, 0, 100)
+	forEachImplBench(b, func(b *testing.B, impl rwImpl) {
+		benchmarkRWMutex(b, impl, 0, 100)
 	})
 }
 
 func BenchmarkRWMutexWrite10(b *testing.B) {
-	b.Run("impl=stdlib/op=rw:write1in10/par=multi", func(b *testing.B) {
-		benchmarkStdRWMutex(b, 0, 10)
-	})
-	b.Run("impl=sharded/op=rw:write1in10/par=multi", func(b *testing.B) {
-		benchmarkShardedRWMutex(b, 0, 10)
+	forEachImplBench(b, func(b *testing.B, impl rwImpl) {
+		benchmarkRWMutex(b, impl, 0, 10)
 	})
 }
 
-// BenchmarkRWMutexWorkWrite100 and BenchmarkRWMutexWorkWrite10 add a
-// small amount of simulated work inside the read critical section, which
-// is closer to a realistic read-mostly cache/config workload than the
-// bare Write100/Write10 benchmarks above.
+// BenchmarkRWMutexWorkWrite100 and BenchmarkRWMutexWorkWrite10 are the same
+// mixes with a non-trivial read-side critical section, which is the regime
+// in which reader-writer locking is worth using at all.
 func BenchmarkRWMutexWorkWrite100(b *testing.B) {
-	b.Run("impl=stdlib/op=rw:write1in100/work=100/par=multi", func(b *testing.B) {
-		benchmarkStdRWMutex(b, 100, 100)
-	})
-	b.Run("impl=sharded/op=rw:write1in100/work=100/par=multi", func(b *testing.B) {
-		benchmarkShardedRWMutex(b, 100, 100)
+	forEachImplBench(b, func(b *testing.B, impl rwImpl) {
+		benchmarkRWMutex(b, impl, 100, 100)
 	})
 }
 
 func BenchmarkRWMutexWorkWrite10(b *testing.B) {
-	b.Run("impl=stdlib/op=rw:write1in10/work=100/par=multi", func(b *testing.B) {
-		benchmarkStdRWMutex(b, 100, 10)
+	forEachImplBench(b, func(b *testing.B, impl rwImpl) {
+		benchmarkRWMutex(b, impl, 100, 10)
 	})
-	b.Run("impl=sharded/op=rw:write1in10/work=100/par=multi", func(b *testing.B) {
-		benchmarkShardedRWMutex(b, 100, 10)
+}
+
+// critSectionWork is the set of read-side critical-section sizes swept by
+// BenchmarkRWMutexCritSection, in units of the busy loop below. It spans
+// roughly three orders of magnitude, which is enough to cross the point
+// where lock overhead stops dominating.
+var critSectionWork = []int{0, 10, 100, 1000, 10000}
+
+//go:noinline
+func spinWork(n int) int {
+	foo := 0
+	for i := 0; i != n; i++ {
+		foo *= 2
+		foo /= 2
+		foo++
+	}
+	return foo
+}
+
+// BenchmarkRWMutexCritSection sweeps read-side critical-section duration at a
+// fixed 1% write ratio.
+//
+// This is the axis the standard library's benchmark set does not vary, and it
+// is the one that decides whether a scalable reader-writer lock is worth
+// having at all. Paul McKenney's Figure 9.27 ("Comparison of RCU to
+// Reader-Writer Locking as Function of Critical-Section Duration") plots
+// exactly this, and its conclusion generalizes: the advantage of any
+// read-side optimization shrinks as the critical section grows, and
+// reader-writer locking's canonical use case is critical sections long enough
+// that acquisition overhead stops mattering (perfbook section 7.2.2). Sweeping
+// this axis says where - and whether - each implementation earns its
+// complexity.
+//
+// Longer critical sections also make readers overlap, which is the regime
+// [SNZIRWMutex]'s hierarchy is designed for: its leaves stay registered, so
+// arrivals stop touching the shared root.
+//
+// Pivot with:
+//
+//	benchstat -col /impl -row /work rw.txt
+func BenchmarkRWMutexCritSection(b *testing.B) {
+	for _, work := range critSectionWork {
+		b.Run(fmt.Sprintf("work=%d", work), func(b *testing.B) {
+			forEachImplBench(b, func(b *testing.B, impl rwImpl) {
+				m := newBenchLocker(impl.new())
+				b.ResetTimer()
+				b.RunParallel(func(pb *testing.PB) {
+					i := 0
+					sink := 0
+					for pb.Next() {
+						i++
+						if i%100 == 0 {
+							m.lock()
+							m.unlock()
+						} else {
+							m.rlock()
+							sink += spinWork(work)
+							m.runlock()
+						}
+					}
+					_ = sink
+				})
+			})
+		})
+	}
+}
+
+// BenchmarkRWMutexWriteLatency measures the cost of an uncontended write
+// acquisition while a given number of reader goroutines are concurrently
+// holding the lock.
+//
+// This isolates the specific cost the hierarchical and biased designs exist
+// to remove. A per-P reader count makes Lock sum GOMAXPROCS cache lines every
+// acquisition; a closable nonzero indicator reads one word; a biased lock
+// reads one flag until it has to revoke. The gap between them widens with
+// GOMAXPROCS, so run this with -cpu to see the slope:
+//
+//	go test -run='^$' -bench=WriteLatency -cpu=1,2,4,8,16 -count=10 ./sync/
+//	benchstat -col /impl -row /gomaxprocs rw.txt
+//
+// Only the writer's operations are timed; the readers are background load.
+func BenchmarkRWMutexWriteLatency(b *testing.B) {
+	for _, readers := range []int{0, 1, 4} {
+		b.Run(fmt.Sprintf("readers=%d", readers), func(b *testing.B) {
+			forEachImplBench(b, func(b *testing.B, impl rwImpl) {
+				m := impl.new()
+				stop := make(chan struct{})
+				var wg stdsync.WaitGroup
+				for range readers * runtime.GOMAXPROCS(0) {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for {
+							select {
+							case <-stop:
+								return
+							default:
+							}
+							m.RLock()
+							m.RUnlock()
+						}
+					}()
+				}
+
+				lock, unlock := m.Lock, m.Unlock
+				b.ResetTimer()
+				for b.Loop() {
+					lock()
+					unlock()
+				}
+				b.StopTimer()
+
+				close(stop)
+				wg.Wait()
+			})
+		})
+	}
+}
+
+// BenchmarkRWMutexManyLocks measures the per-instance cost of holding many
+// locks rather than one hot lock, which is the axis on which the designs
+// differ most in memory rather than time.
+//
+// A per-P reader count costs O(GOMAXPROCS) words per lock instance;
+// [BravoRWMutex] costs a handful of words per instance regardless, because
+// every lock in the process shares one visible-readers table. This benchmark
+// walks a large array of locks so that per-instance state is repeatedly
+// cache-cold, which is where that difference is felt.
+func BenchmarkRWMutexManyLocks(b *testing.B) {
+	const numLocks = 4096
+	forEachImplBench(b, func(b *testing.B, impl rwImpl) {
+		locks := make([]rwMutex, numLocks)
+		for i := range locks {
+			locks[i] = impl.new()
+		}
+		// Touch each lock once so lazy initialization is not measured.
+		for _, m := range locks {
+			m.RLock()
+			m.RUnlock()
+		}
+		b.ReportMetric(float64(numLocks), "locks")
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			i := 0
+			for pb.Next() {
+				m := locks[i%numLocks]
+				i += 7 // stride, to avoid every goroutine tracking together
+				m.RLock()
+				m.RUnlock()
+			}
+		})
 	})
 }

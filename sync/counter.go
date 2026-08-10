@@ -64,14 +64,3 @@ func (c *Counter[T]) Value() T {
 	}
 	return sum
 }
-
-// runtime_procPin disables preemption and returns the current processor ID (P-ID).
-// It ensures the goroutine stays on the current P until runtime_procUnpin is called.
-//
-//go:linkname runtime_procPin runtime.procPin
-func runtime_procPin() int
-
-// Implemented in runtime.
-//
-//go:linkname runtime_procUnpin runtime.procUnpin
-func runtime_procUnpin()
